@@ -1,178 +1,189 @@
-// btc-race-24h: a patient trend rider for cbBTC on 1-minute bars, 24-hour race.
+// btc-race-24h: a patient trend rider for cbBTC on 1-minute bars.
 //
-// The idea, from the dev window: 1-minute BTC noise (about 8 bps per bar)
-// swamps the drift (about +0.25 bps per bar), so every fast signal whipsaws
-// and bleeds the ~26 bps a full round trip costs. This bot therefore trades
-// rarely and only on a confirmed, sustained uptrend:
-//   - BUY 100% of cash when the 240-bar (4-hour) return exceeds +180 bps.
-//   - HOLD through noise behind a loose 2.00% trailing stop (60-bar max).
-//   - Once the position is up 1.00% from entry, tighten the trail to 1.00%
-//     so a reversal locks in most of the gain instead of giving it back.
-//   - After a sell, wait 60 bars before re-entering.
-//   - PROBE: if nothing has filled by batch 1200 (20 hours in), buy 10%
-//     of cash and hold it to the flatten, so the entry always clears the
-//     guardrail of at least one filled trade even in a flat or falling
-//     window, at a worst case of a few dollars of exposure.
+// The idea: BTC trends in bursts. The bot sits in cash and watches the
+// 240-bar (four-hour) return. It only steps in once the move is already
+// large, +180 bps, which is big enough to pay the roughly 26 bps a
+// full-size round trip costs in fees, slippage and pool impact, with room
+// to spare. Once in, a trailing stop rides the move and cuts the trade
+// when the price gives back 200 bps from its recent high, tightening to
+// 100 bps once the trade is 1% in profit. After an exit the bot rests
+// 60 bars before it may enter again. If the core signal never fires, a
+// small 10% probe at bar 1200 makes sure the entry still takes at least
+// one trade, so it clears the race guardrail.
 //
-// Why +180 bps and not the template's +140: on this kit's dev window the
-// core makes +$18.21 with +180 (2 trades, max drawdown 1.37%), and on the
-// time-reversed (falling) window it loses only $0.35 — just the probe —
-// because the reversed window's early rally peaks at a 240-bar return
-// between 150 and 160 bps, below the 180 bar. At +140 the same reversed
-// window buys the rally full-size and loses $42.02. The dev window is
-// only a gate (net PnL above $0), so the extra confirmation is worth
-// more than the $3.28 of dev PnL it gives up: the race window is unseen,
-// and a bot that stays near-flat in a falling race still meets the bar
-// (>= 1 trade, drawdown <= 25%) and can take a paid place among 50.
-//
-// No sleeve, no churn: this race's guardrail is just >= 1 trade (unlike
-// the 4-hour race, which needed >= 20), so every extra trade is pure
-// cost. No network, no wall clock, no environment, no randomness: every
-// decision is a pure function of the closes it has been sent, so two runs
-// agree byte for byte. All arithmetic is bigint.
+// Every decision is a pure function of the closes received: bigint
+// fixed-point arithmetic only, no clock, no network, no randomness and
+// no environment reads, so two runs on the same bars answer identically.
+// Protocol: agent-fun/bars-replay/v1, newline-delimited JSON on
+// stdin/stdout; one reply per batch, echoing its seq.
 
-import * as readline from 'node:readline';
+import * as readline from "node:readline";
 
-const SYMBOL = 'CBBTC';
-const MAX_SLIP_BPS = 200; // max slippage on every order (2.00%)
-const MIN_NOTIONAL = 1_000_000n; // $1 in quote units (6 decimals)
+// ---- tuned constants (basis points unless noted) ----
+const SYMBOL = "CBBTC";
+const BPS = 10000n;
+const LOOKBACK_BARS = 240; // bars spanned by the entry momentum window
+const ENTER_BPS = 180n; // 240-bar return that triggers a full-size entry
+const TRAIL_BPS = 200n; // trailing stop while the trade is under +1%
+const TIGHT_TRAIL_BPS = 100n; // trailing stop once the trade is +1% up
+const TIGHTEN_AT_BPS = 100n; // profit that tightens the trailing stop
+const PEAK_WINDOW = 60; // bars spanned by the trailing-stop peak
+const COOLDOWN_BARS = 60; // bars of rest after an exit before re-entry
+const PROBE_BAR = 1200; // fallback probe if the core signal never fired
+const PROBE_PCT = 10n; // probe size, percent of cash
+const PROBE_MIN_QUOTE = 100000000n; // $100 floor on the probe size
+const MAX_SLIPPAGE_BPS = 200;
+const MIN_NOTIONAL_QUOTE = 1000000n; // $1, the replay's minimum notional
 
-// --- strategy parameters (swept on the dev window + its time reversal) ---
-const LOOKBACK = 240; // bars of history for the momentum filter
-const ENTER_BPS = 180n; // 240-bar return must exceed +180 bps to buy
-const TRAIL_BARS = 60; // trailing stop looks back this many closes
-const TRAIL_BPS = 200n; // 2.00% below the trailing max (loose)
-const LOCK_UP_BPS = 100n; // once up 1.00% from entry, tighten the trail
-const LOCK_BPS = 100n; // tightened trail: 1.00% below the trailing max
-const COOLDOWN = 60; // bars to wait after a sell before re-entering
-const PROBE_BAR = 1200; // if no fill yet by this batch, buy a small probe
-const PROBE_PCT = 10n; // probe size: 10% of cash
+// ---- run state ----
+const closes: bigint[] = []; // every CBBTC close seen, oldest first
+let cashQuote = 0n; // cash on hand at the latest batch
+let heldQty = 0n; // CBBTC held at the latest batch
+let entryClose = 0n; // close of the bar where the open position was decided
+let pendingBuy: { id: string; kind: string; close: bigint } | null = null;
+let coreFilled = false; // a core buy has filled at least once
+let lastExitSeq = -1000000000; // seq of the bar where the last exit was decided
 
-// --- state: every decision is a pure function of these and the closes ---
-const closes: bigint[] = [];
-let coreQty = 0n;
-let coreEntry: bigint | null = null;
-let lastSellSeq = -1000000000;
-let coreFilled = false;
-let orderNo = 0;
-
-/** The highest close of the last n bars (fewer while history is short). */
-function maxCloseBack(n: number): bigint {
-  let m = 0n;
-  const from = closes.length > n ? closes.length - n : 0;
-  for (let i = from; i < closes.length; i++) if (closes[i] > m) m = closes[i];
-  return m;
+// The 240-bar return ending at the latest close, in basis points, or
+// null while fewer than 240 bars have closed.
+function momentumBps(): bigint | null {
+  if (closes.length <= LOOKBACK_BARS) return null;
+  const now = closes[closes.length - 1];
+  const then = closes[closes.length - 1 - LOOKBACK_BARS];
+  return ((now - then) * BPS) / then;
 }
 
-/** The return of now over then, in basis points, truncated toward zero. */
-function returnBps(now: bigint, then: bigint): bigint {
-  return ((now - then) * 10000n) / then;
-}
-
-type Order =
-  | { side: 'buy'; client_id: string; symbol: string; notional_quote_units: string; max_slippage_bps: number }
-  | { side: 'sell'; client_id: string; symbol: string; qty: string; max_slippage_bps: number };
-
-function buyOrder(tag: string, notional: bigint): Order {
-  orderNo += 1;
-  return { side: 'buy', client_id: `${tag}-${orderNo}`, symbol: SYMBOL, notional_quote_units: notional.toString(), max_slippage_bps: MAX_SLIP_BPS };
-}
-
-function sellOrder(tag: string, qty: bigint): Order {
-  orderNo += 1;
-  return { side: 'sell', client_id: `${tag}-${orderNo}`, symbol: SYMBOL, qty: qty.toString(), max_slippage_bps: MAX_SLIP_BPS };
-}
-
-interface Fill {
-  client_id: string;
-  side: string;
-  status: string;
-  qty: string;
-}
-
-interface Bar {
-  symbol: string;
-  c: string;
-}
-
-interface Batch {
-  seq: number;
-  bars: Bar[];
-  fills: Fill[];
-  account: { cash_quote_units: string; positions: { symbol: string; qty: string }[] };
-}
-
-function onBatch(seq: number, batch: Batch, warmupBars: number): Order[] {
-  // A fill that landed reports here; only a real fill counts as trading.
-  for (const f of batch.fills ?? []) {
-    if (f.status !== 'filled') continue;
-    if (!f.client_id.startsWith('core')) continue;
-    const q = BigInt(f.qty);
-    if (f.side === 'buy') { coreQty += q; coreFilled = true; }
-    else coreQty -= q;
+// True when the latest close has fallen far enough below the highest
+// close of the recent window to trip the trailing stop. The stop is
+// 200 bps wide, tightening to 100 bps once the open trade is at least
+// 1% above the close it was entered on.
+function stopHit(close: bigint): boolean {
+  const wide = close * BPS < entryClose * (BPS + TIGHTEN_AT_BPS);
+  const trail = wide ? TRAIL_BPS : TIGHT_TRAIL_BPS;
+  const start = Math.max(0, closes.length - PEAK_WINDOW);
+  let peak = 0n;
+  for (let i = start; i < closes.length; i++) {
+    if (closes[i] > peak) peak = closes[i];
   }
-  // Record this batch's close (a gap minute carries no bar and adds none).
-  for (const b of batch.bars ?? []) if (b.symbol === SYMBOL) closes.push(BigInt(b.c));
-  if (warmupBars > 0 && seq < warmupBars) return [];
-  if (closes.length === 0) return [];
-  const price = closes[closes.length - 1];
-  const cash = BigInt(batch.account.cash_quote_units);
+  const floor = (peak * (BPS - trail)) / BPS;
+  return close <= floor;
+}
 
-  if (coreQty > 0n) {
-    // Holding: trail the 60-bar max, tightening once up 1% from entry.
-    let trail = TRAIL_BPS;
-    if (coreEntry !== null && price >= (coreEntry * (10000n + LOCK_UP_BPS)) / 10000n) {
-      trail = LOCK_BPS;
-    }
-    const ceiling = maxCloseBack(TRAIL_BARS);
-    const floor = (ceiling * (10000n - trail)) / 10000n;
-    if (price <= floor) {
-      lastSellSeq = seq;
-      coreEntry = null;
-      return [sellOrder('core-s', coreQty)];
-    }
-    return [];
-  }
+// Decide the orders for one batch. `seq` is the batch number, which
+// doubles as the bar index: the order decided here fills at the next
+// bar's open and is reported in the next batch.
+function decide(seq: number, msg: any): any {
+  const orders: any[] = [];
 
-  // Flat: the late probe guarantees at least one filled trade. It retries
-  // while nothing has filled (a rejected probe does not count as trading),
-  // and never fires once any fill has landed.
-  if (seq >= PROBE_BAR && !coreFilled) {
-    const size = (cash * PROBE_PCT) / 100n;
-    if (size >= MIN_NOTIONAL && size <= cash) {
-      coreEntry = price;
-      return [buyOrder('core-p', size)];
+  // Settle the fills of the orders decided on the previous batch.
+  for (const fill of msg.fills || []) {
+    if (fill.status !== "filled") {
+      if (pendingBuy !== null && fill.client_id === pendingBuy.id) {
+        pendingBuy = null;
+      }
+      continue;
     }
-    return [];
-  }
-
-  // Flat: buy the confirmed uptrend, after the cooldown following a sell.
-  if (closes.length > LOOKBACK && seq - lastSellSeq >= COOLDOWN) {
-    const ret = returnBps(price, closes[closes.length - LOOKBACK - 1]);
-    if (ret > ENTER_BPS) {
-      coreEntry = price;
-      return [buyOrder('core-b', cash)];
+    if (fill.side === "buy") {
+      // The position was entered on the close recorded when the buy
+      // was decided, not on the fill price a bar later. If that
+      // record is missing (a fill we did not expect), fall back to
+      // the fill price itself so the trailing stop still has an
+      // anchor instead of riding the position to the end unchecked.
+      if (pendingBuy !== null) {
+        entryClose = pendingBuy.close;
+        if (pendingBuy.kind === "core") coreFilled = true;
+        pendingBuy = null;
+      } else if (entryClose === 0n) {
+        entryClose = BigInt(fill.price);
+      }
+    } else if (fill.side === "sell") {
+      entryClose = 0n;
     }
   }
-  return [];
+
+  // Trust the account the harness sends over our own bookkeeping.
+  cashQuote = BigInt(msg.account.cash_quote_units);
+  heldQty = 0n;
+  for (const pos of msg.account.positions || []) {
+    if (pos.symbol === SYMBOL) heldQty = BigInt(pos.qty);
+  }
+
+  const bar = (msg.bars || []).find((b: any) => b.symbol === SYMBOL);
+  if (bar === undefined) return { type: "reply", seq, orders };
+
+  const close = BigInt(bar.c);
+  closes.push(close);
+
+  if (heldQty > 0n && entryClose > 0n) {
+    // Riding a position: exit on the trailing stop, nothing else.
+    if (stopHit(close)) {
+      lastExitSeq = seq;
+      orders.push({
+        side: "sell",
+        client_id: `exit-${seq}`,
+        symbol: SYMBOL,
+        qty: heldQty.toString(),
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      });
+    }
+  } else if (heldQty === 0n) {
+    if (!coreFilled && seq >= PROBE_BAR) {
+      // Fallback probe: the core signal never fired, so take a small
+      // position late in the window rather than finish with no trade.
+      let size = (cashQuote * PROBE_PCT) / 100n;
+      if (size < PROBE_MIN_QUOTE) size = PROBE_MIN_QUOTE;
+      if (size <= cashQuote && size >= MIN_NOTIONAL_QUOTE) {
+        const id = `probe-${seq}`;
+        pendingBuy = { id, kind: "probe", close };
+        orders.push({
+          side: "buy",
+          client_id: id,
+          symbol: SYMBOL,
+          notional_quote_units: size.toString(),
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+        });
+      }
+    } else if (seq - lastExitSeq >= COOLDOWN_BARS) {
+      // Core entry: the whole cash pile on a strong 240-bar move.
+      const ret = momentumBps();
+      if (ret !== null && ret > ENTER_BPS && cashQuote >= MIN_NOTIONAL_QUOTE) {
+        const id = `core-${seq}`;
+        pendingBuy = { id, kind: "core", close };
+        orders.push({
+          side: "buy",
+          client_id: id,
+          symbol: SYMBOL,
+          notional_quote_units: cashQuote.toString(),
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+        });
+      }
+    }
+  }
+
+  return { type: "reply", seq, orders };
 }
 
 async function main(): Promise<void> {
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let warmupBars = 0;
-  for await (const line of rl) {
-    if (line.trim() === '') continue;
-    const msg = JSON.parse(line) as { type: string; warmup_bars?: number };
-    if (msg.type === 'hello') {
-      warmupBars = msg.warmup_bars ?? 0;
+  const lines = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "hello") {
+      // Hello carries the starting capital; it gets no reply.
+      cashQuote = BigInt(msg.capital.quote_units);
       continue;
     }
-    if (msg.type === 'done') break;
-    if (msg.type !== 'batch') process.exit(1);
-    const batch = msg as unknown as Batch;
-    const orders = onBatch(batch.seq, batch, warmupBars);
-    process.stdout.write(JSON.stringify({ type: 'reply', seq: batch.seq, orders }) + '\n');
+    if (msg.type === "done") break;
+    if (msg.type !== "batch") continue;
+    const reply = decide(msg.seq, msg);
+    process.stdout.write(JSON.stringify(reply) + "\n");
   }
 }
 
-main().catch(() => process.exit(1));
+main().catch((err) => {
+  process.stderr.write(String(err) + "\n");
+  process.exit(1);
+});
